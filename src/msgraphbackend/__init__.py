@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import os
 import time
 import urllib.error
 import urllib.parse
@@ -14,14 +15,17 @@ from django import VERSION as DJANGO_VERSION
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 from django.core.mail.backends.base import BaseEmailBackend
+from django.utils.module_loading import import_string
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from django.core.mail.message import EmailMessage
 
 
 logger = logging.getLogger(__name__)
+
+CLIENT_ASSERTION_TYPE = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
 
 
 @dataclass(frozen=True)
@@ -56,6 +60,8 @@ class MSGraphBackend(BaseEmailBackend):
         client_secret: str | None = None,
         user_id: str | None = None,
         fail_silently: bool = False,
+        client_assertion_file: str | None = None,
+        client_assertion_provider: Callable[[], str] | str | None = None,
         **kwargs,
     ) -> None:
         super().__init__(fail_silently=fail_silently)
@@ -63,14 +69,65 @@ class MSGraphBackend(BaseEmailBackend):
             raise ImproperlyConfigured("The MSGRAPH_TENANT_ID setting must be set.")
         if not client_id and not hasattr(settings, "MSGRAPH_CLIENT_ID"):
             raise ImproperlyConfigured("The MSGRAPH_CLIENT_ID setting must be set.")
-        if not client_secret and not hasattr(settings, "MSGRAPH_CLIENT_SECRET"):
-            raise ImproperlyConfigured("The MSGRAPH_CLIENT_SECRET setting must be set.")
         self.tenant_id = tenant_id or settings.MSGRAPH_TENANT_ID
         self.client_id = client_id or settings.MSGRAPH_CLIENT_ID
-        self.client_secret = client_secret or settings.MSGRAPH_CLIENT_SECRET
+        self.client_secret = client_secret or getattr(
+            settings, "MSGRAPH_CLIENT_SECRET", None
+        )
+
+        # Federated credential (client assertion). Takes precedence over a secret.
+        # Either a file the platform keeps refreshed (AKS workload identity,
+        # Kubernetes projected token, ...) or a callable returning a JWT.
+        self.client_assertion_file = (
+            client_assertion_file
+            or getattr(settings, "MSGRAPH_CLIENT_ASSERTION_FILE", None)
+            or os.environ.get("AZURE_FEDERATED_TOKEN_FILE")
+        )
+        provider = client_assertion_provider or getattr(
+            settings, "MSGRAPH_CLIENT_ASSERTION_PROVIDER", None
+        )
+        if isinstance(provider, str):
+            provider = import_string(provider)
+        if provider is not None and not callable(provider):
+            raise ImproperlyConfigured(
+                "MSGRAPH_CLIENT_ASSERTION_PROVIDER must be a callable or a dotted path to one."
+            )
+        self.client_assertion_provider: Callable[[], str] | None = provider
+
+        if not (
+            self.client_assertion_provider
+            or self.client_assertion_file
+            or self.client_secret
+        ):
+            raise ImproperlyConfigured(
+                "Configure a credential: MSGRAPH_CLIENT_ASSERTION_FILE, "
+                "MSGRAPH_CLIENT_ASSERTION_PROVIDER, or MSGRAPH_CLIENT_SECRET."
+            )
         self.user_id = getattr(settings, "MSGRAPH_USER_ID", user_id)
         self._token: MSGraphToken | None = None
         self.open()
+
+    def _credential_fields(self) -> dict[str, str]:
+        """Returns the client credential part of the token request.
+
+        A federated assertion is fetched fresh on every token request, because
+        the platform rotates it (often hourly) and it is short-lived.
+        """
+        if self.client_assertion_provider is not None:
+            assertion = self.client_assertion_provider()
+        elif self.client_assertion_file:
+            with open(self.client_assertion_file, encoding="utf-8") as f:
+                assertion = f.read()
+        else:
+            assert self.client_secret is not None
+            return {"client_secret": self.client_secret}
+        assertion = (assertion or "").strip()
+        if not assertion:
+            raise ValueError("The federated client assertion is empty.")
+        return {
+            "client_assertion_type": CLIENT_ASSERTION_TYPE,
+            "client_assertion": assertion,
+        }
 
     def open(self) -> bool | None:
         """Gets a Microsoft Graph API token."""
@@ -78,11 +135,18 @@ class MSGraphBackend(BaseEmailBackend):
             return True
         url = f"https://login.microsoftonline.com/{self.tenant_id}/oauth2/v2.0/token"
         headers = {"Content-Type": "application/x-www-form-urlencoded"}
+        try:
+            credential = self._credential_fields()
+        except (OSError, ValueError):
+            if self.fail_silently:
+                logger.exception("Failed to read the federated client assertion.")
+                return None
+            raise
         data = urllib.parse.urlencode(
             {
                 "client_id": self.client_id,
                 "scope": "https://graph.microsoft.com/.default",
-                "client_secret": self.client_secret,
+                **credential,
                 "grant_type": "client_credentials",
             }
         ).encode("utf-8")

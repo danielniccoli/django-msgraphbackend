@@ -96,8 +96,24 @@ The *Microsoft Graph Backend for Django* requires the following settings:
 |-----------------------|----------|-------------|
 | MSGRAPH_TENANT_ID     | Yes      | Your [Microsoft Entra tenant ID](https://learn.microsoft.com/en-us/entra/fundamentals/how-to-find-tenant). |
 | MSGRAPH_CLIENT_ID     | Yes      | The [application (client) ID](https://learn.microsoft.com/en-us/graph/auth-register-app-v2) of your Microsoft Entra app. |
-| MSGRAPH_CLIENT_SECRET | Yes      | The secret to your Microsoft Entra application. |
+| MSGRAPH_CLIENT_SECRET | One credential required | The secret to your Microsoft Entra application. |
+| MSGRAPH_CLIENT_ASSERTION_FILE | One credential required | Path to a file holding a federated identity token (JWT), for example a Kubernetes projected service account token. Re-read on every token request. Falls back to the `AZURE_FEDERATED_TOKEN_FILE` environment variable, which AKS workload identity sets. |
+| MSGRAPH_CLIENT_ASSERTION_PROVIDER | One credential required | A callable, or dotted path to one, that returns a federated identity token (JWT). Use it when the token does not come from a file. |
 | MSGRAPH_USER_ID       | No       | If you grant your application the `User.Read.All` application permission, this setting is not required. |
+
+At least one credential must be set. If several are set, the order of precedence is `MSGRAPH_CLIENT_ASSERTION_PROVIDER`, then `MSGRAPH_CLIENT_ASSERTION_FILE` (or `AZURE_FEDERATED_TOKEN_FILE`), then `MSGRAPH_CLIENT_SECRET`.
+
+### Federated credentials (no client secret)
+
+Instead of a client secret, you can add a [federated identity credential](https://learn.microsoft.com/en-us/entra/workload-id/workload-identity-federation) to your Microsoft Entra application and let your platform supply a short-lived token. Nothing needs to be rotated.
+
+```python
+# AKS workload identity: nothing to set, AZURE_FEDERATED_TOKEN_FILE is injected into the pod.
+# Any other file-based token:
+MSGRAPH_CLIENT_ASSERTION_FILE = "/var/run/secrets/tokens/azure-identity-token"
+# Or a callable:
+MSGRAPH_CLIENT_ASSERTION_PROVIDER = "myproject.auth.get_federated_token"
+```
 
 
 
